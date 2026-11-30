@@ -378,6 +378,45 @@
     })();
   });
 
+  // In GitHub's file-tree view, open the folders on the way to `path` (a collapsed folder's files aren't in the
+  // page at all) so the tree can show the file it highlights. Folders are tree items whose id is the folder path,
+  // e.g. `src/main/java/com/acme` when GitHub merges single-child folders. Opening a folder also brings back the
+  // subfolders GitHub remembers as open, so those that weren't showing before are folded again: only the file's
+  // path opens. True if the file's tree item exists.
+  const treeItems = () => [...document.querySelectorAll('[role="treeitem"]')];
+  const toggleFolder = async (folder) => {
+    const want = folder.getAttribute('aria-expanded') === 'true' ? 'false' : 'true';
+    (folder.querySelector('[class*="TreeView-item-toggle"]') || folder).click();
+    await waitFor(() => folder.getAttribute('aria-expanded') === want, 300);
+  };
+  async function revealInTree(path) {
+    const item = () => treeItems().find((n) => n.id === path);
+    if (item()) return true;
+    const shown = new Set(treeItems().map((n) => n.id));
+    for (let i = 0; i < 30 && !item(); i++) {
+      const folder = treeItems().find((n) => n.getAttribute('aria-expanded') === 'false' && path.startsWith(`${n.id}/`));
+      if (!folder) break;
+      await toggleFolder(folder);
+    }
+    for (let i = 0; i < 100; i++) {
+      const extra = treeItems().find((n) => !shown.has(n.id) && n.getAttribute('aria-expanded') === 'true' &&
+        !path.startsWith(`${n.id}/`));
+      if (!extra) break;
+      await toggleFolder(extra);
+    }
+    return !!item();
+  }
+  // Scroll the file tree (not the page) so the file's item is in view.
+  function showInTree(path) {
+    const n = treeItems().find((t) => t.id === path);
+    const box = n && scrollerOf(n);
+    if (!box || box === document.scrollingElement || box === document.documentElement || !n.getBoundingClientRect) return;
+    // The panel can reach below the window, so only the part of it on screen counts.
+    const r = n.getBoundingClientRect(), b = box.getBoundingClientRect();
+    const top = Math.max(b.top, 0), bottom = Math.min(b.bottom, innerHeight);
+    if (r.top < top || r.bottom > bottom) box.scrollTop += r.top - top - (bottom - top - r.height) / 2;
+  }
+
   // `from` is the clicked element: its position is what Back returns to.
   async function go(pr, ctx, target, from) {
     const file = ctx.byPath.get(target.path);
@@ -389,7 +428,7 @@
       // file, then point a new entry at the target file. GitHub highlights it and scrolls to the file; then go on
       // to the exact line. (Picking the file in the tree instead would rewrite the entry being left, and Back would
       // then highlight the wrong file.)
-      const inTree = [...document.querySelectorAll('[role="treeitem"]')].some((n) => n.id === target.path);
+      const inTree = await revealInTree(target.path);
       let navigated = false;
       if (inTree) {
         const fromRef = from && fileOf(from);
@@ -401,12 +440,22 @@
         navigated = true;
         await waitFor(() => scroller.scrollTop !== before, 400); // GitHub's own scroll to the file
         await scrollSettled(scroller);
+        showInTree(target.path);
       }
       let el = findLine(file, target.line);
       if (!el) {
-        // File may be collapsed or not rendered yet; let GitHub load it via its own anchor handling.
+        // File may be collapsed or not rendered yet; let GitHub load it via its own anchor handling. On a big PR
+        // GitHub renders only the files near the viewport and can take several seconds to get to this one; stop
+        // waiting if the reader scrolls or clicks elsewhere meanwhile.
         if (!navigated) location.hash = `diff-${file.hash}`;
-        el = await waitFor(() => findLine(file, target.line), 4000);
+        toast(`Loading ${name}…`, 0);
+        let moved = false;
+        const inputs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+        const onInput = () => { moved = true; };
+        for (const t of inputs) window.addEventListener(t, onInput, { passive: true, capture: true });
+        el = await waitFor(() => moved || findLine(file, target.line), 10000);
+        for (const t of inputs) window.removeEventListener(t, onInput, { capture: true });
+        if (el === true) { toastEl?.classList.remove('diffscout-show'); return; } // the reader moved on
       }
       if (el) {
         if (!navigated) history.pushState(null, '', `#diff-${file.hash}R${target.line}`);
@@ -414,13 +463,18 @@
         rememberPosition(el); // so Forward comes back here
         pin(el, scrollerOf(el), el.getBoundingClientRect?.().top);
         flash(el);
+        if (inTree) showInTree(target.path); // the page moved, and the tree panel with it
         toast(target.note || `${name}:${target.line}`, target.note ? 4000 : 1500);
         return;
       }
-      // The line is in this PR, so stay on the page: we already scrolled to its file.
-      fileBox(file)?.scrollIntoView({ block: 'start' });
-      toast(`${name}:${target.line} is in this file`, 2500);
-      return;
+      // The line is in this PR, so stay on the page if GitHub rendered its file; if it never did, open it instead
+      // of leaving the reader wherever GitHub's jump left them.
+      const box = fileBox(file);
+      if (box) {
+        box.scrollIntoView({ block: 'start' });
+        toast(`${name}:${target.line} is in this file`, 2500);
+        return;
+      }
     }
     const url = `https://github.com/${pr.owner}/${pr.repo}/blob/${ctx.headSha}/${encodePath(target.path)}#L${target.line}`;
     chrome.runtime.sendMessage({ type: 'openTab', url });

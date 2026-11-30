@@ -98,7 +98,25 @@ function apiFor(p) {
 // A PR page running the real content script. `page.click` Cmd+clicks the `nth` (0-based) occurrence of `word` on
 // `line` (1-based) of `file` and returns where the page scrolled, the tabs opened and the last toast.
 // `page.back()` is the browser's Back button; `page.scroller.scrollTop` is how far the diff is scrolled.
-function page({ fileTree = false } = {}) {
+// `renderAt` maps a path to how long (ms) after a jump GitHub takes to render that file (Infinity: never); `fast`
+// runs the page's clock 50x faster so those waits don't slow the tests down.
+// `collapsed` lists folders collapsed in the file tree; their files aren't in the page until expanded.
+function page({ fileTree = false, renderAt = {}, fast = false, collapsed = [] } = {}) {
+  const closed = new Set(collapsed);
+  const dirsOf = (p) => p.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/')); // ancestor folders
+  const visible = (p) => !dirsOf(p).some((d) => closed.has(d));
+  const treeItems = () => [
+    ...[...new Set(Object.keys(FILES).flatMap(dirsOf))].filter(visible).map((d) => {
+      const n = { id: d, getAttribute: (a) => (a === 'aria-expanded' ? String(!closed.has(d)) : null), click: () => (closed.has(d) ? closed.delete(d) : closed.add(d)) };
+      n.querySelector = () => ({ click: n.click }); // the folder's expand toggle
+      return n;
+    }),
+    ...Object.keys(FILES).filter(visible).map((path) => ({ id: path, getAttribute: () => null })),
+  ];
+  const speed = fast ? 50 : 1;
+  const t0 = Date.now();
+  const clock = { now: () => t0 + (Date.now() - t0) * speed };
+  let jumpedAt = 0;
   let cur; // the line being clicked: { text, at0, cell, node }
   const tabs = [];
   const toasts = [];
@@ -131,7 +149,7 @@ function page({ fileTree = false } = {}) {
     scrollIntoView: () => { scrolled.push(lineOf(id)); scroller.scrollTop = 1000 * Object.keys(FILES).indexOf(lineOf(id).split(':')[0]) + 20 * +lineOf(id).split(':')[1]; },
   });
   const ctx = {
-    console, setTimeout, clearTimeout, URL, TextEncoder, crypto: globalThis.crypto,
+    console, setTimeout: (fn, ms) => setTimeout(fn, (ms || 0) / speed), clearTimeout, URL, Date: clock, TextEncoder, crypto: globalThis.crypto,
     navigator: { platform: 'MacIntel' },
     location: {
       pathname: '/acme/app/pull/7/changes',
@@ -139,6 +157,7 @@ function page({ fileTree = false } = {}) {
       set hash(v) {
         const path = Object.keys(FILES).find((f) => `diff-${hash(f)}` === v.replace(/^#/, ''));
         hashNavs.push(path);
+        jumpedAt = clock.now();
         entries.splice(idx + 1, Infinity, { state: null, key: `k${++keys}`, url: `#${v}` }); idx++;
         setTimeout(() => { scroller.scrollTop = 1000 * Object.keys(FILES).indexOf(path); }, 30);
       },
@@ -176,10 +195,19 @@ function page({ fileTree = false } = {}) {
           toString: () => cur.text.slice(start, end), getClientRects: () => [{ left: 0, right: 100, top: 0, bottom: 20 }],
         };
       },
-      getElementById: (id) => (/^diff-[0-9a-f]{64}R\d+$/.test(id) ? row(id) : null),
+      getElementById: (id) => {
+        if (!/^diff-[0-9a-f]{64}R\d+$/.test(id)) return null;
+        const wait = renderAt[lineOf(id).split(':')[0]];
+        return wait == null || clock.now() - jumpedAt >= wait ? row(id) : null;
+      },
       // GitHub's newer view has a file tree; setting location.hash to a file adds a history entry and GitHub
       // scrolls to that file.
-      querySelectorAll: (sel) => (fileTree && sel === '[role="treeitem"]' ? Object.keys(FILES).map((path) => ({ id: path })) : []),
+      querySelectorAll: (sel) => {
+        if (!fileTree) return [];
+        if (sel === '[role="treeitem"]') return treeItems();
+        if (sel === '[role="treeitem"][aria-expanded="false"]') return treeItems().filter((n) => n.getAttribute?.('aria-expanded') === 'false');
+        return [];
+      },
     },
     innerHeight: 800,
     window: {
@@ -198,10 +226,13 @@ function page({ fileTree = false } = {}) {
     scrollTo(y) { for (const fn of winListeners.wheel || []) fn({}); scroller.scrollTop = y; },
     replaced,
     hashNavs,
+    treeItems,
+    closed,
     urls: () => entries.map((e) => e.url || ''),
     entries: () => entries.length,
     async click(file, line, word, nth = 0) {
       const text = FILES[file][line - 1];
+      jumpedAt = clock.now();
       const cell = { ...row(`diff-${hash(file)}R${line}`), dataset: {}, getAttribute: () => null, parentElement: null, tagName: 'TD', childNodes: [1, 2, 3] };
       cell.closest = () => cell;
       cur = { text, cell, node: { nodeType: 3, textContent: word, parentElement: cell }, at0: [...text.matchAll(new RegExp(`\\b${word}\\b`, 'g'))][nth].index };
@@ -285,4 +316,45 @@ test('in GitHub\'s file-tree view, a jump points the URL at the file, then scrol
   assert.deepStrictEqual(p.urls(), [`#diff-${hash('src/shop/OrderService.java')}`, `#diff-${hash('src/shop/OrderRepository.java')}`]);
   await p.back();
   assert.strictEqual(p.scroller.scrollTop, 777);
+});
+
+test('on a big PR, waits for GitHub to render the target file, then scrolls to the line', async () => {
+  const p = page({ fileTree: true, fast: true, renderAt: { 'src/shop/OrderRepository.java': 6000 } });
+  const r = await p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
+  assert.deepStrictEqual(r.at, ['src/shop/OrderRepository.java:4']);
+  assert.deepStrictEqual(r.tabs, []);
+});
+
+test('if GitHub never renders the target file, opens it in a tab instead of leaving the reader stranded', async () => {
+  const p = page({ fileTree: true, fast: true, renderAt: { 'src/shop/OrderRepository.java': Infinity } });
+  const r = await p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
+  assert.deepStrictEqual(r.at, []);
+  assert.strictEqual(r.tabs.length, 1);
+  assert.match(r.tabs[0], /\/blob\/[^/]+\/src\/shop\/OrderRepository\.java#L4$/);
+});
+
+test('if the reader scrolls away while the target file loads, stays put', async () => {
+  const p = page({ fileTree: true, fast: true, renderAt: { 'src/shop/OrderRepository.java': Infinity } });
+  const pending = p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
+  setTimeout(() => p.scrollTo(4321), 60); // ~3s of page time
+  const r = await pending;
+  assert.deepStrictEqual(r.at, []);
+  assert.deepStrictEqual(r.tabs, []);
+  assert.strictEqual(p.scroller.scrollTop, 4321);
+});
+
+test('in the file-tree view, a jump expands the collapsed folders on the way to the file', async () => {
+  const p = page({ fileTree: true, collapsed: ['src', 'src/shop'] });
+  const r = await p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
+  assert.deepStrictEqual(p.hashNavs, ['src/shop/OrderRepository.java']); // still the file-tree flow, not a fallback
+  assert.deepStrictEqual(r.at, ['src/shop/OrderRepository.java:4']);
+  assert.ok(p.treeItems().some((n) => n.id === 'src/shop/OrderRepository.java'));
+});
+
+test('opening the path folds again the subfolders that only showed up because of it', async () => {
+  // GitHub remembers subfolders as open: collapsing `src` and opening it again would show all of them.
+  const p = page({ fileTree: true, collapsed: ['src'] });
+  await p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
+  const open = p.treeItems().filter((n) => n.getAttribute('aria-expanded') === 'true').map((n) => n.id);
+  assert.deepStrictEqual(open, ['src', 'src/shop']);
 });
