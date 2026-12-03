@@ -13,6 +13,10 @@
     'int interface let long match mod module mut new nil none null object override package pass private protected pub public ' +
     'raise return self static string struct super switch synchronized this throw throws trait true try type typeof use val var ' +
     'void while with yield').split(' '));
+  // Keywords in some languages but ordinary names in others (Java's `FilingStatus.from(...)`, JS's `str.match(...)`):
+  // clickable when called or reached through a dot, `from(x)`, `x.match(re)`, `Foo::from`.
+  const SOFT_KEYWORDS = new Set(('as async await def default defer export fn from func go impl let match mod module none ' +
+    'object pass string type use val with yield').split(' '));
 
   const isModifier = (e) => (IS_MAC ? e.metaKey : e.ctrlKey);
   const prInfo = () => {
@@ -99,7 +103,7 @@
     while (s > 0 && isWordChar(t[s - 1])) s--;
     while (e < t.length && isWordChar(t[e])) e++;
     const word = t.slice(s, e);
-    if (!/^[A-Za-z_$][\w$]*$/.test(word) || KEYWORDS.has(word)) return null;
+    if (!/^[A-Za-z_$][\w$]*$/.test(word) || (KEYWORDS.has(word) && !SOFT_KEYWORDS.has(word))) return null;
     const range = document.createRange();
     range.setStart(node, s); range.setEnd(node, e);
     const hit = [...range.getClientRects()].some((r) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
@@ -111,7 +115,9 @@
     const after = document.createRange();
     after.setStart(node, e); after.setEnd(cell, cell.childNodes.length);
     const call = /^\s*(<[^<>()]*>\s*)?\(/.test(after.toString());
-    return { word, range, node, call, receiver: R.receiverOf(before.toString().split('\n').pop()) };
+    const lead = before.toString().split('\n').pop();
+    if (KEYWORDS.has(word) && !call && !/(\.|::|->)\s*$/.test(lead)) return null; // `from x import y`, `x as y`
+    return { word, range, node, call, receiver: R.receiverOf(lead) };
   }
 
   // Which PR file does this element belong to? GitHub tags files and line numbers with diff-<sha256(path)>.

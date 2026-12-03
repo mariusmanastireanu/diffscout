@@ -75,6 +75,19 @@ const FILES = {
     '    }',
     '}',
   ],
+  'src/tax/Bracket.java': [
+    'package tax;',
+    'public enum Bracket {',
+    '    LOW, HIGH;',
+    '    public static Bracket of(Profile profile) {',
+    '        return from(profile.getBracketCode());',
+    '    }',
+    '    // picks the bracket from the profile code',
+    '    public static Bracket from(String code) {',
+    '        return "H".equals(code) ? HIGH : LOW;',
+    '    }',
+    '}',
+  ],
 };
 
 const reply = (data) => ({ ok: true, data });
@@ -357,4 +370,16 @@ test('opening the path folds again the subfolders that only showed up because of
   await p.click('src/shop/OrderService.java', 8, 'findByStoreAndStatus');
   const open = p.treeItems().filter((n) => n.getAttribute('aria-expanded') === 'true').map((n) => n.id);
   assert.deepStrictEqual(open, ['src', 'src/shop']);
+});
+
+test('a method named like a keyword in another language (`from`) jumps when called', async () => {
+  const r = await click('src/tax/Bracket.java', 5, 'from');
+  assert.deepStrictEqual(r.at, ['src/tax/Bracket.java:8']);
+});
+
+test('the same word used as plain text is not clickable', async () => {
+  const r = await click('src/tax/Bracket.java', 7, 'from');
+  assert.deepStrictEqual(r.at, []);
+  assert.deepStrictEqual(r.tabs, []);
+  assert.strictEqual(r.toast, undefined);
 });
